@@ -1,16 +1,28 @@
 import re
 import socket
 import threading
+from queue import Queue
 
 from config import HOST, PORT, ENCODING
 from protocol import create_message, send_json, receive_json
 
 
 connected_clients = {}
+active_connections = set()
+
 clients_lock = threading.Lock()
+ui_events = Queue()
+server_stop_event = threading.Event()
 
 RESERVED_USERNAMES = {'server', 'bot'}
 USERNAME_PATTERN = r'[A-Za-z][A-Za-z0-9_]{2,19}'
+
+
+def publish_event(event_type, text):
+    ui_events.put((event_type, text))
+    
+    if event_type != 'status':
+        print(text)
 
 
 def register_client(username, display_name, connection):
@@ -82,7 +94,10 @@ def send_to_client(username, message):
         return True
     
     except OSError as error:
-        print(f'Não foi possivel enviar mensagem para @{username}: {error}')
+        publish_event(
+            'event',
+            f'Não foi possivel enviar mensagem para @{username}: {error}'
+        )
         return False
 
 
@@ -112,6 +127,11 @@ def send_error(connection, username, description, request_id=None):
         send_to_client(username, error_message)
     else:
         send_json(connection, error_message)
+        
+    publish_event(
+        'event',
+        f'Erro no protocolo (@{username}): {description}'
+    )
 
 
 def handle_chat_message(connection, username, display_name, message):
@@ -155,6 +175,10 @@ def handle_chat_message(connection, username, display_name, message):
         
         status = f'Mensagens públicas enviadas para {delivered} usuários.'
         
+        publish_event(
+            'message',
+            f'[PUBLICO] {display_name} (@{username} -> todos ({delivered}): {content})'
+        )
     else:
         forwarded = create_message(
             message_type = 'message',
@@ -179,6 +203,11 @@ def handle_chat_message(connection, username, display_name, message):
         
         status = f'Mensagem privada enviada para @{recipient}.'
         
+        publish_event(
+            'message',
+            f'[PRIVADO] {display_name} (@{username} -> @{recipient}): {content})'
+        )
+        
     response = create_message(
         message_type = 'response',
         sender = 'server',
@@ -195,81 +224,75 @@ def handle_client(connection, address):
     
     try:
         with connection:
+            
             thread_name = threading.current_thread().name
             
-            print(f'Cliente conectado: {address} - ({thread_name})')
+            publish_event('event', f'Cliente conectado: {address} - ({thread_name})')
             
             with connection.makefile('r', encoding=ENCODING) as reader:
                 identification = receive_json(reader)
                 
                 if identification is None:
-                    print('Cliente desconectou antes da identificação.')
+                    publish_event(
+                        'event', 
+                        f'Cliente {address} desconectou antes da identificação.'
+                    )
                     return
                 
                 if not isinstance(identification, dict):
                     send_error(connection, 'unknown', 'Formato de identificação inválido.')
-                    print('Formato de identificação inválido')
                     return
                 
                 request_id = identification.get('request_id')
                 
                 if not isinstance(request_id, str) or not request_id:
-                    print('ID da identificação inválido.')
                     return
                 
                 if identification.get('message_type') != 'identification':
                     send_error(connection, 'unknown', 'Identificação é obrigatória.', request_id)
-                    print('Identificação é obrigatória.')
                     return
                 
                 username = identification.get('sender', '')
                 content = identification.get('content', '')
                 
-                if not isinstance(username, str):
-                    send_error(connection, username, 'Nome de usuário inválido', request_id)
-                    print('Nome de usuário inválido')
+                if (
+                    not isinstance(username, str)
+                    or not re.fullmatch(
+                        USERNAME_PATTERN,
+                        username.strip()
+                    )
+                ):
+                    send_error(connection, 'unknown', 'Nome de usuário inválido', request_id)
                     return
                 
                 username = username.strip()
                 
-                if not re.fullmatch(USERNAME_PATTERN, username):
-                    send_error(connection, username, 'Formato do nome de usuário inválido.')
-                    print('Formato do nome de usuário inválido')
-                    return
-                
                 if username.casefold() in RESERVED_USERNAMES:
-                    send_error(connection, username, 'Nome de usuário reservado.', request_id)
-                    print('Nome de usuário reservado')
+                    send_error(connection, 'unknown', 'Nome de usuário reservado.', request_id)
                     return
                 
                 if not isinstance(content, dict):
-                    send_error(connection, username, 'Conteúdo de identificação inválido.', request_id)
-                    print('Conteúdo de identificação inválido')
+                    send_error(connection, 'unknown', 'Conteúdo de identificação inválido.', request_id)
+                    return
+                
+                if content.get('role') != 'human':
+                    send_error(connection, 'unknown', 'Função do participante inválida.', request_id)
                     return
                 
                 display_name = content.get('display_name')
-                role = content.get('role')
                 
                 if not isinstance(display_name, str):
-                    send_error(connection, username, 'Nome inválido.', request_id)
-                    print('Nome inválido')
+                    send_error(connection, 'unknown', 'Nome inválido.', request_id)
                     return
                 
                 display_name = display_name.strip()
                 
-                if not display_name or len(display_name) > 60:
-                    send_error(connection, username, 'Tamanho do nome inválido.', request_id)
-                    print('Tamanho do nome inválido')
-                    return
-                
-                if role != 'human':
-                    send_error(connection, username, 'Função do participante inválida.', request_id)
-                    print('Função do participante inválida')
+                if not display_name or not (1 <= len(display_name) <= 60):
+                    send_error(connection, 'unknown', 'Tamanho do nome inválido.', request_id)
                     return
                 
                 if not register_client(username, display_name, connection):
                     send_error(connection, username, 'Nome de usuário está em uso.', request_id)
-                    print('Nome de usuário está em uso')
                     return
                 
                 confirmation = create_message(
@@ -283,13 +306,19 @@ def handle_client(connection, address):
                 send_json(connection, confirmation)
                 mark_client_ready(username, connection)
                 
-                print(f'Usuário conectado: {display_name} (@{username})')
+                publish_event(
+                    'event', 
+                    f'Usuário conectado: {display_name} (@{username})'
+                )
                 
-                while True:
+                while not server_stop_event.is_set():
                     message = receive_json(reader)
                     
                     if message is None:
-                        print(f'{username} disconectou')
+                        publish_event(
+                            'event', 
+                            f'{username} solicitou o disconectou'
+                        )
                         break
                     
                     if not isinstance(message, dict):
@@ -309,7 +338,10 @@ def handle_client(connection, address):
                     message_type = message.get('message_type')
                     
                     if message_type == 'disconnection':
-                        print(f'{username} disconectou')
+                        publish_event(
+                            'event', 
+                            f'{username} solicitou o desligamento'
+                        )
                         break
                     
                     if message_type == 'list_users':
@@ -321,56 +353,97 @@ def handle_client(connection, address):
                             request_id = request_id
                         )
                         
-                        send_json(connection, response)
-                        continue
+                        send_to_client(username, response)
                     
-                    if message_type != 'message':
+                    elif message_type == 'message':
+                        handle_chat_message(
+                            connection,
+                            username,
+                            display_name,
+                            message
+                        )
+                    else:
                         send_error(
                             connection, 
                             username, 
                             'Mensagem inválida', 
                             request_id
                         )
-                        continue
-                    
-                    handle_chat_message(
-                        connection,
-                        username,
-                        display_name,
-                        message
-                    )
                       
     except (OSError, ValueError, KeyError, AttributeError) as error:
-        print(f'Erro de comunicação com {address}: {error}')
+        publish_event(
+            'event', 
+            f'Erro de comunicação com {address}: {error}'
+        )
         
     finally:
         if username is not None:
             if unregister_client(username, connection):
-                print(f'Cliente removido: @{username}')
+                publish_event(
+                    'event', f'Cliente removido: @{username}'
+                )
+        with clients_lock:
+            active_connections.discard(connection)
    
-     
-def start_server():
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        
-        server.bind((HOST, PORT))
-        server.listen()
-        
-        print(f'Servidor iniciou em {HOST}:{PORT}')
-        
-        while True:
-            print('Aguardando conexão...')
-            
-            connection, address = server.accept()
-            
-            client_thread = threading.Thread(
-                target = handle_client,
-                args = (connection, address),
-                name = f'client-{address[1]}',
-                daemon = True
-            )
 
-            client_thread.start()
+def stop_server():
+    server_stop_event.set()
+    
+    with clients_lock:
+        connections = list(active_connections)
+        
+    for connection in connections:
+        try:
+            connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    
+      
+def start_server():
+    server_stop_event.clear()
+    
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            
+            server.bind((HOST, PORT))
+            server.listen()
+            server.settimeout(0.5)
+            
+            publish_event('status', 'Rodando')
+            publish_event(
+                'event', 
+                f'Servidor iniciou em {HOST}:{PORT}'
+            )
+            
+            while not server_stop_event.is_set():
+                try:
+                    connection, address = server.accept()
+                
+                except socket.timeout:
+                    continue
+                with clients_lock:
+                    active_connections.add(connection)
+                    
+                    client_thread = threading.Thread(
+                        target = handle_client,
+                        args = (connection, address),
+                        name = f'client-{address[1]}',
+                        daemon = True
+                    )
+
+                    client_thread.start()
+                    
+    except OSError as error:
+        publish_event(
+            'event',
+            f'Erro no servidor: {error}'
+        )
+    
+    finally:
+        stop_server()
+        publish_event('status', 'Parou')
+        publish_event('event', 'Servidor parou')
 
           
 if __name__ == '__main__':
