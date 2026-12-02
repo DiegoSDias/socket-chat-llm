@@ -1,7 +1,8 @@
 import socket
 import threading
+import ssl
 
-from config import HOST, PORT, ENCODING
+from config import HOST, PORT, ENCODING, TLS_ENABLED, TLS_CERT_FILE
 from protocol import create_message, send_json, receive_json
 
 
@@ -184,42 +185,64 @@ def send_message(connection, username, stop_event):
         send_json(connection, message)
         
     
-
 def start_client():
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
+        with socket.create_connection((HOST, PORT), timeout=10) as tcp_client:
+            
+            if TLS_ENABLED:
+                context = ssl.create_default_context(cafile=str(TLS_CERT_FILE))
+                
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
+                client = context.wrap_socket(tcp_client, server_hostname=HOST)
+            
+            else:
+                client = tcp_client
+            
+            with client:
+                client.settimeout(None)
+                
+                if TLS_ENABLED:
+                    print(
+                        f'Conexão segura estabelecida: '
+                        f'{client.version()} - {client.cipher()[0]}'
+                    )
+                    
+                else:
+                    print('Conectado sem TLS.')
+                    
+                print(f"Conectado ao {HOST}:{PORT}")
 
-            client.connect((HOST, PORT))
-            print(f"Conectado ao {HOST}:{PORT}")
-
-            with client.makefile("r", encoding=ENCODING) as reader:
-                username = identify_client(client, reader)
-                
-                stop_event = threading.Event()
-                
-                receiver_thread = threading.Thread(
-                    target = receive_messages,
-                    args = (reader, stop_event),
-                    name = 'message_receiver',
-                    daemon = True
-                )
-                
-                receiver_thread.start()
-                
-                try:
-                    send_message(client, username, stop_event)
-                finally:
-                    stop_event.set()
+                with client.makefile("r", encoding=ENCODING) as reader:
+                    username = identify_client(client, reader)
+                    
+                    stop_event = threading.Event()
+                    
+                    receiver_thread = threading.Thread(
+                        target = receive_messages,
+                        args = (reader, stop_event),
+                        name = 'message_receiver',
+                        daemon = True
+                    )
+                    
+                    receiver_thread.start()
                     
                     try:
-                        client.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-                    
-                    receiver_thread.join(timeout=2)
+                        send_message(client, username, stop_event)
+                    finally:
+                        stop_event.set()
+                        
+                        try:
+                            client.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        
+                        receiver_thread.join(timeout=2)
 
         print("Cliente parou")
 
+    except ssl.SSLCertVerificationError as error:
+        print(f'A validação do certificado TLS falhou: {error}')
+    
     except (OSError, ValueError, KeyError, AttributeError) as error:
         print(f"Erro de comunicação: {error}")
 

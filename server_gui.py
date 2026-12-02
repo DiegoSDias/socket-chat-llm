@@ -6,7 +6,7 @@ import tkinter as tk
 from tkinter import ttk
 from tkinter.scrolledtext import ScrolledText
 
-from config import HOST, PORT
+from config import HOST, PORT, TLS_ENABLED
 from server import (
     list_connected_clients,
     start_server,
@@ -62,6 +62,11 @@ class ServerGUI:
             header,
             text=f'{HOST}:{PORT}'
         ).pack(side='left')
+        
+        ttk.Label(
+            header,
+            text='TLS ENABLED' if TLS_ENABLED else 'TLS DISABLED'
+        ).pack(side='left', padx=12)
 
         self.stop_button = ttk.Button(
             header,

@@ -1,9 +1,11 @@
 import re
 import socket
 import threading
+import ssl
+import traceback
 from queue import Queue
 
-from config import HOST, PORT, ENCODING
+from config import HOST, PORT, ENCODING, TLS_ENABLED, TLS_CERT_FILE, TLS_KEY_FILE
 from protocol import create_message, send_json, receive_json
 
 
@@ -16,6 +18,20 @@ server_stop_event = threading.Event()
 
 RESERVED_USERNAMES = {'server', 'bot'}
 USERNAME_PATTERN = r'[A-Za-z][A-Za-z0-9_]{2,19}'
+
+
+
+def create_server_tls_context():
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+
+    context.load_cert_chain(
+        certfile=str(TLS_CERT_FILE),
+        keyfile=str(TLS_KEY_FILE)
+    )
+
+    return context
 
 
 def publish_event(event_type, text):
@@ -224,10 +240,26 @@ def handle_client(connection, address):
     
     try:
         with connection:
+            if isinstance(connection, ssl.SSLSocket):
+                connection.settimeout(10)
+
+                connection.do_handshake()
+
+                connection.settimeout(None)
+
+                publish_event(
+                    'event',
+                    f'TLS estabelecido com {address}: '
+                    f'{connection.version()} - '
+                    f'{connection.cipher()[0]}'
+                )
             
             thread_name = threading.current_thread().name
-            
-            publish_event('event', f'Cliente conectado: {address} - ({thread_name})')
+
+            publish_event(
+                'event', 
+                f'Cliente conectado: {address} - ({thread_name})'
+            )
             
             with connection.makefile('r', encoding=ENCODING) as reader:
                 identification = receive_json(reader)
@@ -372,9 +404,12 @@ def handle_client(connection, address):
                       
     except (OSError, ValueError, KeyError, AttributeError) as error:
         publish_event(
-            'event', 
-            f'Erro de comunicação com {address}: {error}'
+            'event',
+            f'Erro de comunicação com {address}: '
+            f'{type(error).__name__}: {error}'
         )
+
+        traceback.print_exc()
         
     finally:
         if username is not None:
@@ -403,6 +438,12 @@ def start_server():
     server_stop_event.clear()
     
     try:
+        tls_context = (
+            create_server_tls_context()
+            if TLS_ENABLED
+            else None
+        )
+        
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
             server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             
@@ -411,9 +452,12 @@ def start_server():
             server.settimeout(0.5)
             
             publish_event('status', 'Rodando')
+            
+            mode = 'TLS habilitado' if TLS_ENABLED else 'TCP simples'
+            
             publish_event(
                 'event', 
-                f'Servidor iniciou em {HOST}:{PORT}'
+                f'Servidor iniciou em {HOST}:{PORT} ({mode})'
             )
             
             while not server_stop_event.is_set():
@@ -422,6 +466,24 @@ def start_server():
                 
                 except socket.timeout:
                     continue
+                
+                try:
+                    if tls_context is not None:
+                        connection = tls_context.wrap_socket(
+                            connection,
+                            server_side=True,
+                            do_handshake_on_connect=False
+                        )
+                        
+                except OSError as error:
+                    connection.close()
+                    
+                    publish_event(
+                        'event',
+                        f'Falha na configuração do TLS para {address}: {error}'
+                    )
+                    continue
+                
                 with clients_lock:
                     active_connections.add(connection)
                     
