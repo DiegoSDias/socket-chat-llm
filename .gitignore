@@ -16,5 +16,8 @@ logs/
 *.key
 *.pem
 
+# Bot authentication credential
+certificates/bot.token
+
 # Testes
 .pytest_cache/

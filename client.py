@@ -2,7 +2,7 @@ import socket
 import threading
 import ssl
 
-from config import HOST, PORT, ENCODING, TLS_ENABLED, TLS_CERT_FILE
+from config import HOST, PORT, ENCODING, TLS_ENABLED, TLS_CERT_FILE, BOT_NAME
 from protocol import create_message, send_json, receive_json
 
 
@@ -81,7 +81,10 @@ def receive_messages(reader, stop_event):
                 text = content.get('text', '')
                 scope = content.get('scope', 'public')
                 
-                label = 'Privado' if scope == 'private' else 'Público'
+                if sender.casefold() == BOT_NAME.casefold():
+                    label = 'Inteligência Artificial'
+                else:
+                    label = 'Privado' if scope == 'private' else 'Público'
                 
                 print(f'\n[{label}] {display_name} (@{sender}): {text}')
                 
@@ -121,7 +124,13 @@ def receive_messages(reader, stop_event):
 
 
 def send_message(connection, username, stop_event):
-    print('Comandos: \n/users - Para listar os usuários \nexit - Para sair \n@username message - Para enviar uma mensagem privada')
+    print(
+    'Comandos:\n'
+    '/users - Listar os usuários\n'
+    '/exit - Sair do chat\n'
+    '@username mensagem - Enviar mensagem privada\n'
+    '@bot pergunta - Consultar a inteligência artificial'
+)
     
     while not stop_event.is_set():
         try:
