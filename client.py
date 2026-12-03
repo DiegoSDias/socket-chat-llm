@@ -1,21 +1,69 @@
 import socket
 import threading
 import ssl
+import re
 
-from config import HOST, PORT, ENCODING, TLS_ENABLED, TLS_CERT_FILE, BOT_NAME
+from config import (
+    HOST, PORT, ENCODING, TLS_ENABLED, TLS_CERT_FILE, BOT_NAME,
+    USERNAME_PATTERN, MAX_MESSAGE_LENGTH, MAX_BOT_QUESTION_LENGTH
+)
 from protocol import create_message, send_json, receive_json
 
 
-def identify_client(connection, reader):
-    display_name = input("Informe seu nome de exibição: ").strip()
+def connect_to_server():
+    connection = socket.create_connection((HOST, PORT), timeout=10)
 
-    while not display_name:
-        display_name = input("Informe um nome de exibição válido: ").strip()
-    
-    username = input("Informe seu node de usuário: ").strip()
+    try:
+        if TLS_ENABLED:
+            context = ssl.create_default_context(cafile=str(TLS_CERT_FILE))
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            connection = context.wrap_socket(connection, server_hostname=HOST)
+        return connection
+    except Exception:
+        connection.close()
+        raise
 
-    while not username:
-        username = input("Informe um nome de usuário válido: ").strip()
+
+def prepare_message(username, content):
+    content = content.strip()
+    if not content:
+        raise ValueError('Digite uma mensagem.')
+    if content.lower() in ('/exit', '/users'):
+        message_type = 'disconnection' if content.lower() == '/exit' else 'list_users'
+        return create_message(message_type, username, 'server', '')
+    if content.startswith('/'):
+        raise ValueError('Comando desconhecido.')
+    if content.startswith('@'):
+        parts = content.split(maxsplit=1)
+        if len(parts) != 2 or len(parts[0]) == 1:
+            raise ValueError('Use: @nome_usuario mensagem')
+        recipient, text = parts[0][1:], parts[1].strip()
+        if recipient.casefold() == 'all':
+            raise ValueError('Para enviar ao público, escreva a mensagem sem @all.')
+        if recipient.casefold() == 'server':
+            raise ValueError('O destinatário @server é reservado.')
+        if not re.fullmatch(USERNAME_PATTERN, recipient):
+            raise ValueError('Nome de destinatário inválido.')
+    else:
+        recipient, text = 'all', content
+    limit = MAX_BOT_QUESTION_LENGTH if recipient.casefold() == BOT_NAME.casefold() else MAX_MESSAGE_LENGTH
+    if len(text) > limit:
+        raise ValueError(f'A mensagem deve ter até {limit} caracteres.')
+    return create_message('message', username, recipient, text)
+
+
+def identify_client(connection, reader, display_name=None, username=None):
+    if display_name is None:
+        display_name = input('Informe seu nome de exibição: ').strip()
+        while not display_name:
+            display_name = input('Informe um nome de exibição válido: ').strip()
+    if username is None:
+        username = input('Informe seu nome de usuário: ').strip()
+        while not username:
+            username = input('Informe um nome de usuário válido: ').strip()
+    display_name, username = display_name.strip(), username.strip()
+    if not display_name or not username:
+        raise ValueError('Informe o nome de exibição e o nome de usuário.')
 
 
     identification = create_message(
@@ -141,111 +189,42 @@ def send_message(connection, username, stop_event):
         if stop_event.is_set():
             break
         
-        if not content:
-            break
-        
-        if content.lower() == '/exit':
-            disconnection = create_message(
-                message_type="disconnection",
-                sender=username,
-                recipient="server",
-                content="",
-            )
-            
-            send_json(connection, disconnection)
-            break
-        
-        if content.lower() == '/users':
-            message = create_message(
-                message_type='list_users', 
-                sender=username, 
-                recipient="server", 
-                content=''
-            )
-            
-            send_json(connection, message)
+        try:
+            message = prepare_message(username, content)
+        except ValueError as error:
+            print(error)
             continue
-        
-        if content.startswith('/'):
-            print('Comando desconhecido.')
-            continue
-        
-        if content.startswith('@'):
-            target, separator, text = content.partition(' ')
-            
-            if not separator or not target[1] or not text.strip():
-                print('Use: @nome_usuário mensagem')
-                continue
-            
-            recipient = target[1:]
-            text = text.strip()
-            
-        else:
-            recipient = 'all'
-            text = content
-            
-        message = create_message(
-            message_type='message',
-            sender=username,
-            recipient=recipient,
-            content=text
-        )
-        
         send_json(connection, message)
+        if message['message_type'] == 'disconnection':
+            break
         
     
 def start_client():
     try:
-        with socket.create_connection((HOST, PORT), timeout=10) as tcp_client:
-            
+        with connect_to_server() as client:
             if TLS_ENABLED:
-                context = ssl.create_default_context(cafile=str(TLS_CERT_FILE))
-                
-                context.minimum_version = ssl.TLSVersion.TLSv1_2
-                client = context.wrap_socket(tcp_client, server_hostname=HOST)
-            
+                print(f'Conexão segura estabelecida: {client.version()}')
             else:
-                client = tcp_client
-            
-            with client:
+                print('Conectado sem TLS.')
+            print(f'Conectado ao {HOST}:{PORT}')
+            with client.makefile('r', encoding=ENCODING) as reader:
+                username = identify_client(client, reader)
                 client.settimeout(None)
-                
-                if TLS_ENABLED:
-                    print(
-                        f'Conexão segura estabelecida: '
-                        f'{client.version()} - {client.cipher()[0]}'
-                    )
-                    
-                else:
-                    print('Conectado sem TLS.')
-                    
-                print(f"Conectado ao {HOST}:{PORT}")
-
-                with client.makefile("r", encoding=ENCODING) as reader:
-                    username = identify_client(client, reader)
-                    
-                    stop_event = threading.Event()
-                    
-                    receiver_thread = threading.Thread(
-                        target = receive_messages,
-                        args = (reader, stop_event),
-                        name = 'message_receiver',
-                        daemon = True
-                    )
-                    
-                    receiver_thread.start()
-                    
+                stop_event = threading.Event()
+                receiver_thread = threading.Thread(
+                    target=receive_messages, args=(reader, stop_event),
+                    name='message_receiver', daemon=True
+                )
+                receiver_thread.start()
+                try:
+                    send_message(client, username, stop_event)
+                finally:
+                    stop_event.set()
                     try:
-                        send_message(client, username, stop_event)
-                    finally:
-                        stop_event.set()
-                        
-                        try:
-                            client.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-                        
-                        receiver_thread.join(timeout=2)
+                        client.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    receiver_thread.join(timeout=2)
 
         print("Cliente parou")
 
@@ -256,8 +235,6 @@ def start_client():
         print(f"Erro de comunicação: {error}")
 
 
-if __name__ == "__main__":
-    try:
-        start_client()
-    except KeyboardInterrupt:
-        print("Cliente foi interrompido")
+if __name__ == '__main__':
+    from client_gui import main
+    main()
