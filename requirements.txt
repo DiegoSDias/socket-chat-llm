@@ -1,0 +1,6 @@
+# No third-party Python packages are required.
+# The application and tests use only the Python standard library.
+#
+# Install these runtime prerequisites separately:
+# - Python 3.11+ with Tcl/Tk (tkinter).
+# - Ollama with the model configured in config.py (default: qwen3:1.7b).
