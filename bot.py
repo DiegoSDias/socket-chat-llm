@@ -17,7 +17,9 @@ from config import (
     OLLAMA_API_URL,
     OLLAMA_MODEL,
     OLLAMA_TIMEOUT,
-    BOT_HISTORY_LIMIT
+    BOT_HISTORY_LIMIT,
+    BOT_SESSION_HISTORY_LIMIT,
+    MAX_BOT_QUESTION_LENGTH
 )
 
 from protocol import create_message, send_json, receive_json
@@ -76,7 +78,9 @@ def ask_ollama(history_key, question):
 
         data = json.load(response)
 
-    answer = data.get('message', {}).get('content', '')
+    if not isinstance(data, dict) or not isinstance(data.get('message'), dict):
+        raise ValueError('O Ollama retornou uma resposta inválida.')
+    answer = data['message'].get('content', '')
 
     if not isinstance(answer, str) or not answer.strip():
         raise ValueError('O Ollama retornou uma resposta vazia.')
@@ -89,13 +93,16 @@ def ask_ollama(history_key, question):
         {'role': 'assistant', 'content': answer}
     ]
 
+    conversation_history.pop(history_key, None)
     if BOT_HISTORY_LIMIT is None:
         conversation_history[history_key] = updated_history
     else:
         conversation_history[history_key] = updated_history[
             -(BOT_HISTORY_LIMIT * 2):
         ]
-        return answer
+    while len(conversation_history) > BOT_SESSION_HISTORY_LIMIT:
+        del conversation_history[next(iter(conversation_history))]
+    return answer
 
 
 def identify_bot(connection, reader):
@@ -167,8 +174,8 @@ def process_bot_message(connection, message):
     if not question.strip():
         answer = 'Por favor, envie uma pergunta válida.'
 
-    elif len(question) > 2000:
-        answer = 'Sua pergunta excede o limite de 2000 caracteres.'
+    elif len(question) > MAX_BOT_QUESTION_LENGTH:
+        answer = f'Sua pergunta excede o limite de {MAX_BOT_QUESTION_LENGTH} caracteres.'
 
     else:
         print(f'Processando solicitação de @{sender}: {request_id}')
