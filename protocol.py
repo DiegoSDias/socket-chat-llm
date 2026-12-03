@@ -1,7 +1,7 @@
 import json
 import uuid
 
-from config import ENCODING
+from config import ENCODING, MAX_FRAME_SIZE
 
 def create_message(message_type, sender, recipient, content, request_id=None):
     return {
@@ -14,13 +14,18 @@ def create_message(message_type, sender, recipient, content, request_id=None):
     
 def send_json(connection, data):
     message = json.dumps(data, ensure_ascii=False) + '\n'
-    connection.sendall(message.encode(ENCODING))
+    encoded = message.encode(ENCODING)
+    if len(encoded) > MAX_FRAME_SIZE:
+        raise ValueError('Mensagem excede o limite de 64 KiB do protocolo.')
+    connection.sendall(encoded)
 
 def receive_json(reader):
-    line = reader.readline()
+    line = reader.readline(MAX_FRAME_SIZE + 1)
     
     if not line:
         return None
+    if len(line.encode(ENCODING)) > MAX_FRAME_SIZE:
+        raise ValueError('Mensagem excede o limite de 64 KiB do protocolo.')
     
     if not line.endswith('\n'):
         raise ValueError('Mensagem Incompleta.')

@@ -3,6 +3,7 @@ import re
 import socket
 import ssl
 import threading
+import time
 import traceback
 import uuid
 from queue import Queue
@@ -15,7 +16,13 @@ from config import (
     TLS_CERT_FILE,
     TLS_KEY_FILE,
     BOT_NAME,
-    BOT_SHARED_TOKEN
+    BOT_SHARED_TOKEN,
+    USERNAME_PATTERN,
+    IDENTIFICATION_TIMEOUT,
+    MAX_MESSAGE_LENGTH,
+    MAX_BOT_QUESTION_LENGTH,
+    BOT_REQUEST_TIMEOUT,
+    MAX_PENDING_BOT_REQUESTS_PER_USER
 )
 from protocol import create_message, send_json, receive_json
 
@@ -29,7 +36,6 @@ ui_events = Queue()
 server_stop_event = threading.Event()
 
 RESERVED_USERNAMES = {'server', 'all', BOT_NAME.casefold()}
-USERNAME_PATTERN = r'[A-Za-z][A-Za-z0-9_]{2,19}'
 MAX_PENDING_BOT_REQUESTS = 100
 
 
@@ -158,7 +164,7 @@ def send_to_client(username, message, expected_session_id=None):
 
         return True
 
-    except OSError as error:
+    except (OSError, ValueError) as error:
         publish_event(
             'event',
             f'Não foi possível enviar a mensagem para @{username}: {error}'
@@ -197,9 +203,29 @@ def send_error(connection, username, description, request_id=None):
     )
 
 
+def expire_bot_requests():
+    now = time.monotonic()
+    with clients_lock:
+        expired = [request for request in pending_bot_requests.values()
+                   if request['deadline'] <= now]
+        for request in expired:
+            del pending_bot_requests[(request['sender_session_id'], request['request_id'])]
+    for request in expired:
+        error = create_message(
+            'error', 'server', request['sender'],
+            'Tempo limite para a resposta do bot. Tente novamente.', request['request_id']
+        )
+        send_to_client(request['sender'], error, request['sender_session_id'])
+
+
 def forward_bot_request(connection, username, display_name, message):
+    expire_bot_requests()
     request_id = message['request_id']
     content = message['content']
+    if len(content) > MAX_BOT_QUESTION_LENGTH:
+        send_error(connection, username,
+                   f'A pergunta deve ter até {MAX_BOT_QUESTION_LENGTH} caracteres.', request_id)
+        return
 
     error_description = None
     pending_request = None
@@ -229,6 +255,10 @@ def forward_bot_request(connection, username, display_name, message):
             if request_key in pending_bot_requests:
                 error_description = 'Esta solicitação ao bot já está pendente.'
 
+            elif sum(request['sender_session_id'] == sender_session_id
+                     for request in pending_bot_requests.values()) >= MAX_PENDING_BOT_REQUESTS_PER_USER:
+                error_description = 'Aguarde a resposta da sua pergunta anterior ao bot.'
+
             elif len(pending_bot_requests) >= MAX_PENDING_BOT_REQUESTS:
                 error_description = 'O bot está ocupado. Tente novamente mais tarde.'
 
@@ -237,7 +267,8 @@ def forward_bot_request(connection, username, display_name, message):
                     'request_id': request_id,
                     'sender': username,
                     'sender_session_id': sender_session_id,
-                    'bot_session_id': bot['session_id']
+                    'bot_session_id': bot['session_id'],
+                    'deadline': time.monotonic() + BOT_REQUEST_TIMEOUT
                 }
 
                 pending_bot_requests[request_key] = pending_request
@@ -302,6 +333,7 @@ def forward_bot_request(connection, username, display_name, message):
 
 
 def forward_bot_response(connection, username, display_name, message):
+    expire_bot_requests()
     request_id = message['request_id']
     recipient = message['recipient']
     content = message['content']
@@ -391,6 +423,11 @@ def handle_chat_message(connection, username, display_name, message):
         send_error(
             connection, username, 'A mensagem não pode ser vazia.', request_id
         )
+        return
+
+    if len(content) > MAX_MESSAGE_LENGTH:
+        send_error(connection, username,
+                   f'A mensagem deve ter até {MAX_MESSAGE_LENGTH} caracteres.', request_id)
         return
 
     # Bot replies must match a pending request and a specific user session.
@@ -496,10 +533,9 @@ def handle_client(connection, address):
 
     try:
         with connection:
+            connection.settimeout(IDENTIFICATION_TIMEOUT)
             if isinstance(connection, ssl.SSLSocket):
-                connection.settimeout(10)
                 connection.do_handshake()
-                connection.settimeout(None)
 
                 publish_event(
                     'event',
@@ -643,6 +679,7 @@ def handle_client(connection, address):
                 )
 
                 send_json(connection, confirmation)
+                connection.settimeout(None)
                 mark_client_ready(username, connection)
 
                 participant_type = 'Bot' if role == 'bot' else 'Usuário'
@@ -710,6 +747,9 @@ def handle_client(connection, address):
                             'Tipo de mensagem inválido.', request_id
                         )
 
+    except TimeoutError:
+        if not server_stop_event.is_set():
+            publish_event('event', f'Tempo limite para identificar o cliente {address}.')
     except (OSError, ValueError, KeyError, AttributeError) as error:
         if not server_stop_event.is_set():
             publish_event(
@@ -739,10 +779,16 @@ def stop_server():
             connection.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+        # makefile() keeps the descriptor open; release it to interrupt reads.
+        try:
+            socket.close(connection.detach())
+        except OSError:
+            pass
 
 
 def start_server():
     server_stop_event.clear()
+    client_threads = []
 
     try:
         tls_context = (
@@ -752,7 +798,10 @@ def start_server():
         )
 
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
-            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+                server.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             server.bind((HOST, PORT))
             server.listen()
             server.settimeout(0.5)
@@ -767,6 +816,7 @@ def start_server():
             )
 
             while not server_stop_event.is_set():
+                expire_bot_requests()
                 try:
                     connection, address = server.accept()
 
@@ -805,12 +855,16 @@ def start_server():
                 )
 
                 client_thread.start()
+                client_threads.append(client_thread)
 
     except OSError as error:
         publish_event('event', f'Erro no servidor: {error}')
 
     finally:
         stop_server()
+        # Finish old sessions before allowing another start in the same window.
+        for client_thread in client_threads:
+            client_thread.join()
         publish_event('status', 'Parou')
         publish_event('event', 'Servidor parou.')
 
